@@ -12,7 +12,6 @@ import {
   Cloud,
   Download,
   Droplets,
-  Gauge,
   LayoutDashboard,
   MapPin,
   Menu,
@@ -23,91 +22,96 @@ import {
   Wind,
   X,
 } from 'lucide-react'
+import TelemetryChart from '@/components/telemetry-chart'
+import { useLiveTelemetry } from '@/lib/use-live-telemetry'
+import type { MqttStatus } from '@/lib/use-live-telemetry'
 
-type Range = '24 hours' | '7 days' | '30 days'
-type Station = { name: string; area: string; aqi: number; pm25: number; status: string; updated: string }
+type AqiBand = { label: string; kind: string; value: number }
 
-const baseStations: Station[] = [
-  { name: 'Central Park', area: 'Downtown · Node 01', aqi: 42, pm25: 10.2, status: 'Good', updated: 'Just now' },
-  { name: 'Riverside North', area: 'Riverside · Node 04', aqi: 58, pm25: 16.8, status: 'Moderate', updated: '1 min ago' },
-  { name: 'East Market', area: 'East District · Node 07', aqi: 116, pm25: 41.3, status: 'Unhealthy', updated: '2 min ago' },
-  { name: 'West Industrial', area: 'West District · Node 09', aqi: 76, pm25: 22.4, status: 'Moderate', updated: '1 min ago' },
-]
-
-const trendSets: Record<Range, number[]> = {
-  '24 hours': [53, 48, 58, 45, 44, 50, 39, 43, 37, 45, 34, 42, 38, 47, 41, 36, 44, 32, 39, 35, 42, 33, 38, 30],
-  '7 days': [61, 55, 48, 52, 44, 47, 38, 43, 37, 41, 35, 39, 33, 42, 36, 31, 37, 30, 35, 29, 34, 27, 32, 25],
-  '30 days': [70, 65, 59, 62, 56, 60, 51, 56, 49, 54, 47, 52, 43, 48, 41, 47, 39, 44, 37, 41, 34, 39, 32, 29],
+function estimateAqi(pm25: number): AqiBand {
+  const bands = [
+    { low: 0, high: 9, aqiLow: 0, aqiHigh: 50, label: 'Good', kind: 'good' },
+    { low: 9.1, high: 35.4, aqiLow: 51, aqiHigh: 100, label: 'Moderate', kind: 'moderate' },
+    { low: 35.5, high: 55.4, aqiLow: 101, aqiHigh: 150, label: 'Sensitive groups', kind: 'moderate' },
+    { low: 55.5, high: 125.4, aqiLow: 151, aqiHigh: 200, label: 'Unhealthy', kind: 'unhealthy' },
+    { low: 125.5, high: 225.4, aqiLow: 201, aqiHigh: 300, label: 'Very unhealthy', kind: 'unhealthy' },
+    { low: 225.5, high: 325.4, aqiLow: 301, aqiHigh: 500, label: 'Hazardous', kind: 'unhealthy' },
+  ]
+  const concentration = Math.floor(pm25 * 10) / 10
+  const band = bands.find((item) => concentration <= item.high) ?? bands[bands.length - 1]
+  const value = Math.round(((band.aqiHigh - band.aqiLow) / (band.high - band.low)) * (concentration - band.low) + band.aqiLow)
+  return { label: band.label, kind: band.kind, value: Math.max(0, Math.min(value, 500)) }
 }
 
-function TrendChart({ range }: { range: Range }) {
-  const values = trendSets[range]
-  const points = values.map((value, index) => `${(index / (values.length - 1)) * 100},${100 - value}`).join(' ')
-  const area = `0,100 ${points} 100,100`
-
-  return (
-    <div className="chart-wrap" aria-label={`PM2.5 trend over ${range}`}>
-      <div className="chart-y-labels"><span>60</span><span>45</span><span>30</span><span>15</span><span>0</span></div>
-      <div className="chart-canvas">
-        <div className="chart-grid"><i /><i /><i /><i /><i /></div>
-        <svg className="trend-svg" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="PM2.5 line chart trending downward">
-          <defs><linearGradient id="areaFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="var(--accent)" stopOpacity=".2"/><stop offset="100%" stopColor="var(--accent)" stopOpacity="0"/></linearGradient></defs>
-          <polygon points={area} fill="url(#areaFill)" />
-          <polyline points={points} fill="none" stroke="var(--accent)" strokeWidth="1.8" vectorEffect="non-scaling-stroke" strokeLinejoin="round" strokeLinecap="round" />
-          <circle cx="100" cy={100 - values[values.length - 1]} r="2.1" fill="var(--accent)" stroke="var(--panel)" strokeWidth="1.1" vectorEffect="non-scaling-stroke" />
-        </svg>
-        <div className="chart-x-labels">{(range === '24 hours' ? ['12 AM', '4 AM', '8 AM', '12 PM', '4 PM', '8 PM'] : range === '7 days' ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] : ['Dec 1', 'Dec 5', 'Dec 10', 'Dec 15', 'Dec 20', 'Dec 25']).map((label) => <span key={label}>{label}</span>)}</div>
-      </div>
-    </div>
-  )
+function relativeTime(timestamp: number, now: number) {
+  if (!now || !timestamp) return 'Waiting for data'
+  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000))
+  if (seconds < 5) return 'Just now'
+  if (seconds < 60) return `${seconds}s ago`
+  return `${Math.floor(seconds / 60)}m ago`
 }
 
-function AqiRing() {
-  return <div className="aqi-ring" aria-label="Air quality index 68, moderate"><div><strong>68</strong><span>US AQI</span></div></div>
+function formatValue(value: number | undefined, digits = 1) {
+  return typeof value === 'number' ? value.toFixed(digits) : '—'
+}
+
+const connectionLabel: Record<MqttStatus, string> = {
+  connecting: 'Connecting',
+  connected: 'Connected',
+  reconnecting: 'Reconnecting',
+  disconnected: 'Offline',
+  error: 'Connection error',
 }
 
 export default function AirQualityDashboard() {
-  const [range, setRange] = useState<Range>('24 hours')
   const [activeNav, setActiveNav] = useState('Overview')
   const [mobileNav, setMobileNav] = useState(false)
   const [query, setQuery] = useState('')
-  const [showAllAlerts, setShowAllAlerts] = useState(false)
-  const stations = useMemo(() => baseStations.filter((station) => `${station.name} ${station.area}`.toLowerCase().includes(query.toLowerCase())), [query])
+  const { status, latest, history, clock } = useLiveTelemetry()
+  const isOnline = Boolean(latest && clock - latest.receivedAt <= 90000)
+  const aqi = latest ? estimateAqi(latest.pm25) : null
+  const stationName = latest ? latest.nodeId.replace(/^node/i, 'Node ') : 'Node 01'
+  const stationIsElevated = Boolean(latest && latest.pm25 > 35.4)
+  const stationLabel = latest ? `${stationName} · airquality/${latest.nodeId}/data` : 'airquality/node1/data'
+  const matchesSearch = useMemo(() => !query || `${stationName} ${stationLabel}`.toLowerCase().includes(query.toLowerCase()), [query, stationName, stationLabel])
 
   return (
     <main className="app-shell">
       <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}>
         <div className="brand"><div className="brand-mark"><Wind size={20} strokeWidth={2.1} /></div><div><span className="brand-name">AEROSCOPE</span><span className="brand-caption">ENVIRONMENTAL INTELLIGENCE</span></div><button className="icon-button mobile-close" aria-label="Close navigation" onClick={() => setMobileNav(false)}><X size={18}/></button></div>
-        <div className="workspace-switch"><div className="workspace-symbol">M</div><div className="workspace-copy"><strong>Metro City</strong><span>Monitoring network</span></div><ChevronDown size={15} /></div>
+        <div className="workspace-switch"><div className="workspace-symbol">M</div><div className="workspace-copy"><strong>Metro City</strong><span>MQTT demo network</span></div><ChevronDown size={15} /></div>
         <div className="nav-label">WORKSPACE</div>
         <nav className="main-nav" aria-label="Main navigation">
-          {[{ label: 'Overview', icon: LayoutDashboard }, { label: 'Live map', icon: MapPin }, { label: 'Stations', icon: Radio }, { label: 'Analytics', icon: Activity }].map(({ label, icon: Icon }) => <button key={label} onClick={() => { setActiveNav(label); setMobileNav(false) }} className={`nav-item ${activeNav === label ? 'nav-active' : ''}`}><Icon size={17}/><span>{label}</span>{label === 'Stations' && <span className="nav-count">12</span>}</button>)}
+          {[{ label: 'Overview', icon: LayoutDashboard }, { label: 'Live map', icon: MapPin }, { label: 'Stations', icon: Radio }, { label: 'Analytics', icon: Activity }].map(({ label, icon: Icon }) => <button key={label} onClick={() => { setActiveNav(label); setMobileNav(false) }} className={`nav-item ${activeNav === label ? 'nav-active' : ''}`}><Icon size={17}/><span>{label}</span>{label === 'Stations' && latest && <span className="nav-count">1</span>}</button>)}
         </nav>
         <div className="nav-label tools-label">PREFERENCES</div>
-        <nav className="main-nav" aria-label="Preferences"><button className="nav-item" onClick={() => setActiveNav('Alerts')}><Bell size={17}/><span>Alert rules</span><span className="alert-dot"/></button><button className="nav-item" onClick={() => setActiveNav('Settings')}><Settings2 size={17}/><span>Settings</span></button></nav>
-        <div className="sidebar-bottom"><div className="system-status"><span className="status-dot"/><span>All systems operational</span></div><div className="profile"><div className="avatar">JD</div><div className="profile-copy"><strong>Jordan Davis</strong><span>Network administrator</span></div><MoreHorizontal size={18}/></div></div>
+        <nav className="main-nav" aria-label="Preferences"><button className="nav-item" onClick={() => setActiveNav('Alerts')}><Bell size={17}/><span>Alert rules</span>{stationIsElevated && <span className="alert-dot"/>}</button><button className="nav-item" onClick={() => setActiveNav('Settings')}><Settings2 size={17}/><span>Settings</span></button></nav>
+        <div className="sidebar-bottom"><div className={`system-status ${status === 'connected' ? 'status-connected' : ''}`}><span className="status-dot"/><span>MQTT {connectionLabel[status].toLowerCase()}</span></div><div className="profile"><div className="avatar">JD</div><div className="profile-copy"><strong>Jordan Davis</strong><span>Network administrator</span></div><MoreHorizontal size={18}/></div></div>
       </aside>
       {mobileNav && <button className="mobile-backdrop" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
 
       <section className="main-area">
-        <header className="topbar"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={19}/></button><div className="breadcrumb"><span>Monitoring</span><span className="breadcrumb-slash">/</span><strong>{activeNav}</strong></div><div className="topbar-actions"><span className="demo-pill"><span/> DEMO DATA</span><button className="icon-button top-help" aria-label="Help"><CircleHelp size={18}/></button><button className="top-avatar" aria-label="Account menu">JD</button></div></header>
+        <header className="topbar"><button className="icon-button mobile-menu" aria-label="Open navigation" onClick={() => setMobileNav(true)}><Menu size={19}/></button><div className="breadcrumb"><span>Monitoring</span><span className="breadcrumb-slash">/</span><strong>{activeNav}</strong></div><div className="topbar-actions"><span className="demo-pill"><span/> PUBLIC MQTT DEMO</span><button className="icon-button top-help" aria-label="Help"><CircleHelp size={18}/></button><button className="top-avatar" aria-label="Account menu">JD</button></div></header>
 
         <div className="dashboard-content">
-          <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> CITY NETWORK <span className="eyebrow-separator">/</span> LIVE OVERVIEW</div><h1>Air quality overview</h1><p>Environmental conditions across Metro City.</p></div><div className="heading-actions"><button className="date-button"><span className="live-pulse"/> Live conditions <ChevronDown size={15}/></button><button className="export-button" onClick={() => window.print()}><Download size={15}/> <span>Export report</span></button></div></section>
+          <section className="page-heading"><div><div className="eyebrow"><span className="eyebrow-line"/> HIVE MQ <span className="eyebrow-separator">/</span> LIVE TELEMETRY</div><h1>Air quality overview</h1><p>Live readings from the subscribed ESP32 sensor topic.</p></div><div className="heading-actions"><span className={`date-button connection-button ${status}`}><span className="live-pulse"/> {connectionLabel[status]} <ChevronDown size={15}/></span><button className="export-button" onClick={() => window.print()}><Download size={15}/> <span>Export report</span></button></div></section>
+
+          <div className="demo-warning" role="note"><AlertTriangle size={15}/><span>Public unauthenticated demo feed. Messages can be spoofed; do not use these readings for health or safety decisions.</span></div>
 
           <section className="overview-grid" aria-label="Current air quality summary">
-            <article className="summary-card aqi-card"><div className="summary-top"><span className="summary-label">CITYWIDE AIR QUALITY</span><MoreHorizontal size={17}/></div><div className="aqi-content"><AqiRing/><div className="aqi-copy"><strong>Moderate</strong><span>Air quality is acceptable</span><span>for most people today.</span></div></div><div className="card-foot"><span className="tiny-indicator"/> Updated just now <span className="foot-divider">·</span> 12 stations online</div></article>
-            <article className="summary-card"><div className="summary-top"><span className="summary-label">FINE PARTICLES</span><div className="metric-icon teal-icon"><Cloud size={16}/></div></div><div className="metric-number">18.4 <span>µg/m³</span></div><div className="metric-bottom"><span className="trend-down"><ArrowDownRight size={14}/> 8.2%</span><span>vs. previous 24h</span></div><div className="mini-bars" aria-hidden="true">{[30,43,35,56,45,38,62,44,53,38,47,33,41,28,36,25,34,21,31,18,27,16,22,13].map((height, i) => <i key={i} style={{ height: `${height}%` }}/>)}</div></article>
-            <article className="summary-card"><div className="summary-top"><span className="summary-label">CARBON DIOXIDE</span><div className="metric-icon blue-icon"><Activity size={16}/></div></div><div className="metric-number">412 <span>ppm</span></div><div className="metric-bottom"><span className="trend-up"><ArrowUpRight size={14}/> 2.1%</span><span>vs. previous 24h</span></div><div className="metric-context"><span className="context-line"><i style={{width:'42%'}}/></span><span>Outdoor baseline <b>420 ppm</b></span></div></article>
-            <article className="summary-card"><div className="summary-top"><span className="summary-label">WEATHER CONDITIONS</span><div className="metric-icon neutral-icon"><Droplets size={16}/></div></div><div className="weather-main"><strong>22°</strong><span>Partly cloudy</span></div><div className="weather-details"><span><Wind size={14}/> 8 km/h</span><span><Droplets size={14}/> 64%</span></div><div className="weather-note">Temperature & humidity</div></article>
+            <article className="summary-card aqi-card"><div className="summary-top"><span className="summary-label">ESTIMATED PM2.5 AQI</span><MoreHorizontal size={17}/></div><div className="aqi-content"><div className={`aqi-ring ${aqi?.kind ?? ''}`} aria-label={aqi ? `Estimated AQI ${aqi.value}, ${aqi.label}` : 'Waiting for sensor data'}><div><strong>{aqi?.value ?? '—'}</strong><span>US AQI</span></div></div><div className="aqi-copy"><strong className={aqi?.kind ?? ''}>{aqi?.label ?? 'No reading yet'}</strong><span>{latest ? 'Calculated from live PM2.5.' : 'Waiting for a valid MQTT reading.'}</span><span>Low-cost sensor estimate.</span></div></div><div className="card-foot"><span className={`tiny-indicator ${isOnline ? '' : 'indicator-muted'}`}/> {latest ? `Updated ${relativeTime(latest.receivedAt, clock)}` : 'No sensor message received'} <span className="foot-divider">·</span> {isOnline ? '1 node online' : '0 nodes online'}</div></article>
+            <article className="summary-card"><div className="summary-top"><span className="summary-label">FINE PARTICLES</span><div className="metric-icon teal-icon"><Cloud size={16}/></div></div><div className="metric-number">{formatValue(latest?.pm25)} <span>µg/m³</span></div><div className="metric-bottom"><span className={latest ? 'trend-down' : 'trend-neutral'}>{latest ? <><ArrowDownRight size={14}/> LIVE</> : '—'}</span><span>{latest ? 'MQTT reading' : 'Waiting for node1'}</span></div><div className="mini-bars" aria-hidden="true">{Array.from({ length: 24 }, (_, index) => { const sample = history.slice(-24)[index]; const height = sample ? Math.max(4, Math.min(100, sample.pm25 / 60 * 100)) : 5; return <i key={index} style={{ height: `${height}%` }}/> })}</div></article>
+            <article className="summary-card"><div className="summary-top"><span className="summary-label">COARSE PARTICLES</span><div className="metric-icon blue-icon"><Activity size={16}/></div></div><div className="metric-number">{formatValue(latest?.pm10)} <span>µg/m³</span></div><div className="metric-bottom"><span className="trend-neutral">{latest ? 'LIVE' : '—'}</span><span>{latest ? 'MQTT reading' : 'Waiting for node1'}</span></div><div className="metric-context"><span className="context-line"><i style={{ width: `${latest ? Math.min(100, latest.pm10 / 150 * 100) : 0}%` }}/></span><span>PMS / SDS sensor output</span></div></article>
+            <article className="summary-card"><div className="summary-top"><span className="summary-label">ENVIRONMENT</span><div className="metric-icon neutral-icon"><Droplets size={16}/></div></div><div className="weather-main"><strong>{latest ? `${latest.temperature.toFixed(1)}°` : '—'}</strong><span>{latest ? 'Sensor temperature' : 'Waiting for node1'}</span></div><div className="weather-details"><span><Wind size={14}/> {latest ? `${latest.humidity.toFixed(0)}% RH` : '—'}</span><span><Droplets size={14}/> {latest ? `${latest.gasRaw} ADC` : '—'}</span></div><div className="weather-note">Humidity · MQ-135 raw ADC</div></article>
           </section>
 
-          <section className="content-grid"><article className="panel trend-panel"><div className="panel-header"><div><div className="panel-title-row"><h2>Particulate matter</h2><span className="quality-tag">PM2.5</span></div><p>Average concentration across all stations</p></div><div className="range-control" role="group" aria-label="Chart time range">{(['24 hours','7 days','30 days'] as Range[]).map((item) => <button key={item} className={range === item ? 'range-active' : ''} onClick={() => setRange(item)}>{item}</button>)}</div></div><div className="chart-legend"><span className="legend-line"/> PM2.5 <span className="legend-unit">µg/m³</span><span className="chart-current">Current <strong>18.4</strong></span></div><TrendChart range={range}/><div className="chart-note"><span className="note-dot"/> Concentrations are trending down <span>·</span> Daily guideline: 15 µg/m³</div></article>
+          <section className="content-grid"><article className="panel trend-panel"><div className="panel-header"><div><div className="panel-title-row"><h2>Particulate matter</h2><span className="quality-tag">PM2.5</span></div><p>Recent messages from this browser session</p></div><span className="chart-current">Current <strong>{formatValue(latest?.pm25)}</strong> µg/m³</span></div><div className="chart-legend"><span className="legend-line"/> PM2.5 <span className="legend-unit">µg/m³</span><span className="chart-session">Up to 24 recent readings · not stored</span></div><TelemetryChart readings={history}/><div className="chart-note"><span className="note-dot"/> Live readings are held in memory for this session only <span>·</span> Validate against a calibrated reference</div></article>
 
-          <article className="panel alerts-panel"><div className="panel-header"><div><div className="panel-title-row"><h2>Network alerts</h2><span className="alert-count">2</span></div><p>Events needing your attention</p></div><button className="icon-button more-button" aria-label="More alert options"><MoreHorizontal size={18}/></button></div><div className="alert-list"><div className="alert-item"><div className="alert-icon critical"><AlertTriangle size={16}/></div><div className="alert-copy"><strong>Elevated PM2.5 detected</strong><span>East Market station · 41.3 µg/m³</span><span className="alert-time">8 minutes ago</span></div><span className="severity severity-high">HIGH</span></div><div className="alert-item"><div className="alert-icon warning"><Wind size={16}/></div><div className="alert-copy"><strong>Gas sensor calibration due</strong><span>West Industrial · Node 09</span><span className="alert-time">24 minutes ago</span></div><span className="severity severity-medium">MEDIUM</span></div>{showAllAlerts && <div className="alert-item"><div className="alert-icon warning"><Radio size={16}/></div><div className="alert-copy"><strong>Signal strength fluctuating</strong><span>Riverside North · Node 04</span><span className="alert-time">1 hour ago</span></div><span className="severity severity-low">LOW</span></div>}</div><button className="view-alerts" onClick={() => setShowAllAlerts((value) => !value)}>{showAllAlerts ? 'Show fewer alerts' : 'View all alerts'} <ArrowUpRight size={14}/></button></article></section>
+          <article className="panel alerts-panel"><div className="panel-header"><div><div className="panel-title-row"><h2>Network alerts</h2><span className="alert-count">{stationIsElevated ? 1 : 0}</span></div><p>Based on the latest received sensor message</p></div><button className="icon-button more-button" aria-label="More alert options"><MoreHorizontal size={18}/></button></div><div className="alert-list">{stationIsElevated ? <div className="alert-item"><div className="alert-icon critical"><AlertTriangle size={16}/></div><div className="alert-copy"><strong>Elevated PM2.5 reading</strong><span>{stationName} · {latest?.pm25.toFixed(1)} µg/m³</span><span className="alert-time">{relativeTime(latest?.receivedAt ?? 0, clock)}</span></div><span className="severity severity-high">CHECK</span></div> : <div className="alert-empty">{latest ? 'No threshold alerts for the current reading.' : 'Alerts will appear after a valid sensor message arrives.'}</div>}</div><div className="alert-source">Demo threshold: PM2.5 above 35.4 µg/m³</div></article></section>
 
-          <section className="panel stations-panel"><div className="stations-header"><div><div className="panel-title-row"><h2>Monitoring stations</h2><span className="station-count">12</span></div><p>Live readings from your sensor network</p></div><div className="station-actions"><label className="search-box"><Search size={15}/><input aria-label="Search stations" placeholder="Search stations" value={query} onChange={(event) => setQuery(event.target.value)}/></label><button className="filter-button"><Settings2 size={15}/><span>Filter</span><ChevronDown size={13}/></button></div></div><div className="station-table-wrap"><table className="station-table"><thead><tr><th>STATION</th><th>AQI</th><th>PM2.5 <span>µg/m³</span></th><th>STATUS</th><th>LAST UPDATED</th><th aria-label="Actions"/></tr></thead><tbody>{stations.map((station) => <tr key={station.name}><td><div className="station-name"><div className="station-marker"><MapPin size={15}/></div><div><strong>{station.name}</strong><span>{station.area}</span></div></div></td><td><span className={`aqi-value ${station.status === 'Unhealthy' ? 'aqi-unhealthy' : ''}`}>{station.aqi}</span></td><td>{station.pm25.toFixed(1)}</td><td><span className={`station-status ${station.status.toLowerCase()}`}><i/>{station.status}</span></td><td className="updated-cell"><span className="tiny-indicator"/>{station.updated}</td><td><button className="row-more" aria-label={`More actions for ${station.name}`}><MoreHorizontal size={17}/></button></td></tr>)}</tbody></table>{stations.length === 0 && <div className="empty-search">No stations match “{query}”.</div>}</div><div className="table-footer"><span>Showing <strong>{stations.length}</strong> of 12 stations</span><button onClick={() => setActiveNav('Stations')}>View all stations <ArrowUpRight size={14}/></button></div></section>
-          <footer className="dashboard-footer"><span><span className="footer-live-dot"/> Network telemetry nominal</span><span>Sample dashboard data · Not connected to sensors</span><span>Last sync: just now</span></footer>
+          <section className="panel stations-panel"><div className="stations-header"><div><div className="panel-title-row"><h2>Monitoring stations</h2><span className="station-count">{isOnline ? '1' : '0'}</span></div><p>Subscribed sensor: {stationLabel}</p></div><div className="station-actions"><label className="search-box"><Search size={15}/><input aria-label="Search stations" placeholder="Search stations" value={query} onChange={(event) => setQuery(event.target.value)}/></label><button className="filter-button" onClick={() => setQuery('')}><Settings2 size={15}/><span>Reset</span><ChevronDown size={13}/></button></div></div><div className="station-table-wrap"><table className="station-table"><thead><tr><th>STATION / TOPIC</th><th>AQI*</th><th>PM2.5 <span>µg/m³</span></th><th>PM10 <span>µg/m³</span></th><th>MQ-135 <span>ADC</span></th><th>STATUS</th><th>LAST UPDATED</th><th aria-label="Actions"/></tr></thead><tbody>{latest && matchesSearch ? <tr><td><div className="station-name"><div className="station-marker"><MapPin size={15}/></div><div><strong>{stationName}</strong><span>Public MQTT demo · node1</span></div></div></td><td><span className={`aqi-value ${aqi?.kind === 'unhealthy' ? 'aqi-unhealthy' : ''}`}>{aqi?.value ?? '—'}</span></td><td>{latest.pm25.toFixed(1)}</td><td>{latest.pm10.toFixed(1)}</td><td>{latest.gasRaw}</td><td><span className={`station-status ${aqi?.kind ?? ''}`}><i/>{isOnline ? (aqi?.label ?? 'Live') : 'Stale'}</span></td><td className="updated-cell"><span className={`tiny-indicator ${isOnline ? '' : 'indicator-muted'}`}/>{relativeTime(latest.receivedAt, clock)}</td><td><button className="row-more" aria-label="More actions for Node 01"><MoreHorizontal size={17}/></button></td></tr> : <tr><td colSpan={8} className="empty-table-cell">{latest ? 'No sensor station matches your search.' : 'Waiting for valid telemetry on airquality/node1/data…'}</td></tr>}</tbody></table></div><div className="table-footer"><span>Showing <strong>{latest && matchesSearch ? '1' : '0'}</strong> live MQTT node</span><button onClick={() => setActiveNav('Stations')}>Topic details <ArrowUpRight size={14}/></button></div></section>
+          <footer className="dashboard-footer"><span><span className={`footer-live-dot ${isOnline ? '' : 'indicator-muted'}`}/> {status === 'connected' ? `HiveMQ public broker · ${connectionLabel[status]}` : `HiveMQ public broker · ${connectionLabel[status]}`}</span><span>Public unauthenticated topic: airquality/node1/data</span><span>Last message: {latest ? relativeTime(latest.receivedAt, clock) : 'none yet'}</span></footer>
+          <p className="measurement-note">* AQI is an estimate from low-cost PM2.5 sensor data using US EPA breakpoints. Public demo messages are unauthenticated, can be spoofed, and are not suitable for health, safety, or regulatory decisions.</p>
         </div>
       </section>
     </main>
